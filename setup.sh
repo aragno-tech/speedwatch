@@ -25,10 +25,6 @@ command -v python3 &>/dev/null \
     || die "python3 not found. Install it with: sudo apt install python3"
 green "python3 found"
 
-command -v pip3 &>/dev/null \
-    || die "pip3 not found. Install it with: sudo apt install python3-pip"
-green "pip3 found"
-
 if ! command -v speedtest &>/dev/null; then
     echo ""
     echo "  speedtest CLI not found. Install it from Ookla, then re-run this script:"
@@ -44,12 +40,18 @@ green "speedtest CLI found"
 
 header "Installing Python dependencies"
 
-if pip3 install -r requirements.txt -q 2>/dev/null; then
+if python3 -c "import dotenv, influxdb, requests, urllib3" 2>/dev/null; then
+    green "Dependencies already installed"
+elif command -v pip3 &>/dev/null && pip3 install -r requirements.txt -q 2>/dev/null; then
     green "Dependencies installed"
-elif pip3 install -r requirements.txt --user -q 2>/dev/null; then
-    green "Dependencies installed (user install)"
 else
-    die "pip install failed. Try manually: pip3 install -r requirements.txt --break-system-packages"
+    echo ""
+    echo "  Raspberry Pi OS and Debian do not let pip install system-wide."
+    echo "  Install the packages with apt, then re-run this script:"
+    echo ""
+    echo "    sudo apt install python3-dotenv python3-influxdb python3-requests python3-urllib3"
+    echo ""
+    exit 1
 fi
 
 mkdir -p var log
@@ -94,6 +96,8 @@ else
         read -r EMAIL_RECIPIENTS
     fi
 
+    # The file can hold a mail password: readable by you only.
+    ( umask 077; : > .env )
     cat > .env <<EOF
 # Device identity
 DEVICE_HOST=${DEVICE_HOST}
@@ -162,13 +166,13 @@ add_cron_line() {
 ask "Run a speed test every 30 minutes? (y/N)"
 read -r SETUP_CRON
 if [[ "${SETUP_CRON,,}" == "y" ]]; then
-    add_cron_line "*/30 * * * * cd ${SCRIPT_DIR} && python3 speedwatch.py >> log/cron.log 2>&1"
+    add_cron_line "*/30 * * * * cd ${SCRIPT_DIR} && python3 speedwatch.py >> cron.log 2>&1"
 fi
 
 ask "Start the dashboard automatically on reboot? (y/N)"
 read -r SETUP_DASHBOARD
 if [[ "${SETUP_DASHBOARD,,}" == "y" ]]; then
-    add_cron_line "@reboot cd ${SCRIPT_DIR} && python3 dashboard.py >> log/dashboard.log 2>&1"
+    add_cron_line "@reboot cd ${SCRIPT_DIR} && python3 dashboard.py >> dashboard.log 2>&1"
 fi
 
 # --- done ---

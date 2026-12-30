@@ -4,7 +4,11 @@
 python3 speedwatch.py
         │
         ▼
- write_log(--START--)
+ open_run_line()
+        │
+        ▼
+ is_throttle_blocked()?  YES ──► log, flush_outbox(), exit without calling Ookla
+        │ NO
         │
         ▼
  get_server_candidates()
@@ -31,7 +35,7 @@ python3 speedwatch.py
         ▼       ▼                                                   │
    run_speedtest(server_id)                                         │
    └─ /usr/bin/speedtest -f json -s <id>                           │
-      returns (stdout, stderr)                                      │
+      stopped after 180 s                                           │
         │                                                           │
         ├─► "Limit reached" in stderr/stdout?                       │
         │       YES └──► set_throttle_block() (1 h, doubles to 24) │
@@ -40,7 +44,7 @@ python3 speedwatch.py
         │                return False ──────────────────────────────┤
         │       NO                                                   │
         ├─► stdout empty?                                            │
-        │       YES └──► write_log + send_email(stderr)             │
+        │       YES └──► write_log                                  │
         │                write_server_log(SKIP reason=no_output)    │
         │                return False ──────────────────────────────┤
         │       NO                                                   │
@@ -67,7 +71,7 @@ python3 speedwatch.py
        write_log + send_email      │
                                    NO
                                    │
-                                   └─► try each fallback server
+                                   └─► try up to 3 fallbacks, 90 s apart
                                          write_server_log(FALLBACK preferred→fallback)
                                          run_test_for_server(fallback_id)
                                                (same flow as above)
@@ -80,5 +84,8 @@ python3 speedwatch.py
                             record_server_used(preferred_id)
         │
         ▼
- write_log(--END--)
+ flush_outbox()  (send points an earlier run had to buffer)
+        │
+        ▼
+ close_run_line()
 ```

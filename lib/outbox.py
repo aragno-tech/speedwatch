@@ -6,15 +6,19 @@ measurement used to be lost, leaving a hole in the series exactly when it
 matters. An outage is data, not absence, so a point that cannot be delivered is
 persisted here and sent later.
 
-Two things matter for measurement integrity:
+Three things matter for measurement integrity:
 
   * The point keeps the timestamp it was MEASURED at, not the one it was
     finally delivered at. Without that, a replayed backlog would claim the
     connection was fine at times it was not.
+  * A point the server will never accept is set aside, not deleted, so it
+    cannot block the points behind it. It keeps its row, with the time and the
+    reason.
   * Nothing is ever dropped silently. The row cap is deliberately high, and
     hitting it is logged as an error rather than quietly trimming history.
 """
 
+import fcntl
 import json
 import os
 import sqlite3
@@ -34,9 +38,20 @@ CREATE TABLE IF NOT EXISTS pending (
     tags_json   TEXT    NOT NULL,
     fields_json TEXT    NOT NULL,
     attempts    INTEGER NOT NULL DEFAULT 0,
-    last_error  TEXT
+    last_error  TEXT,
+    rejected_at TEXT
 )
 """
+
+# InfluxDB answers with these when the point itself is wrong: a field type
+# conflict, older than the retention period, or too large. Sending it again
+# cannot help. Everything else, a wrong token or a missing bucket included, can
+# be put right, so those points keep waiting.
+_REJECTED_CODES = (400, 413, 422)
+
+
+def is_rejection(error):
+    return getattr(error, 'code', None) in _REJECTED_CODES
 
 
 def _connect():
@@ -44,6 +59,14 @@ def _connect():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(_CREATE)
+    if 'rejected_at' not in [r[1] for r in conn.execute("PRAGMA table_info(pending)")]:
+        try:
+            conn.execute("ALTER TABLE pending ADD COLUMN rejected_at TEXT")
+        except sqlite3.OperationalError as e:
+            # Another process added it between the check and here.
+            if 'duplicate column' not in str(e):
+                conn.close()
+                raise
     conn.commit()
     return conn
 
@@ -65,47 +88,55 @@ def enqueue(measurement, tags, fields, measured_at=None, error=None):
              (str(error)[:500] if error else None))
         )
         conn.commit()
-        n = conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        n = conn.execute("SELECT COUNT(*) FROM pending WHERE rejected_at IS NULL").fetchone()[0]
     finally:
         conn.close()
     return n
 
 
 def pending_count():
+    """Points still waiting to be delivered. Points set aside are not counted."""
     if not os.path.isfile(DB_PATH):
         return 0
     conn = _connect()
     try:
-        return conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        return conn.execute("SELECT COUNT(*) FROM pending WHERE rejected_at IS NULL").fetchone()[0]
     finally:
         conn.close()
-
-
-def over_cap():
-    """True when the backlog has passed MAX_ROWS. Caller must log this loudly:
-    nothing is trimmed here, because trimming would delete measurements."""
-    return pending_count() > MAX_ROWS
 
 
 def flush(write_points, limit=200):
     """Deliver pending points oldest first using write_points(payload).
 
     Each point is sent with its original measured_at. A row is deleted only
-    after its write returned without raising. Stops at the first failure, so a
+    after its write returned without raising. A point the server rejects is set
+    aside and the next one is tried. Any other failure stops the run, so a
     resolver that is still down costs one attempt, not `limit` attempts.
 
-    Returns (delivered, remaining, error_or_None).
+    Only one process flushes at a time; another returns at once.
+
+    Returns (delivered, rejected, remaining, error_or_None), where the error is
+    the last one seen.
     """
     if not os.path.isfile(DB_PATH):
-        return 0, 0, None
+        return 0, 0, 0, None
+    with open(DB_PATH + '.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0, 0, pending_count(), None
+        return _flush_locked(write_points, limit)
 
+
+def _flush_locked(write_points, limit):
     conn = _connect()
     delivered = 0
+    rejected = 0
     err = None
     try:
         rows = conn.execute(
             "SELECT id, measured_at, measurement, tags_json, fields_json "
-            "FROM pending ORDER BY id ASC LIMIT ?",
+            "FROM pending WHERE rejected_at IS NULL ORDER BY id ASC LIMIT ?",
             (limit,)
         ).fetchall()
 
@@ -120,6 +151,14 @@ def flush(write_points, limit=200):
                 write_points([point])
             except Exception as e:  # delivery still failing, leave the rest
                 err = e
+                if is_rejection(e):
+                    conn.execute(
+                        "UPDATE pending SET attempts = attempts + 1, last_error = ?, rejected_at = ? WHERE id = ?",
+                        (str(e)[:500], utc_now(), row_id)
+                    )
+                    conn.commit()
+                    rejected += 1
+                    continue
                 conn.execute(
                     "UPDATE pending SET attempts = attempts + 1, last_error = ? WHERE id = ?",
                     (str(e)[:500], row_id)
@@ -130,7 +169,7 @@ def flush(write_points, limit=200):
             conn.commit()
             delivered += 1
 
-        remaining = conn.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        remaining = conn.execute("SELECT COUNT(*) FROM pending WHERE rejected_at IS NULL").fetchone()[0]
     finally:
         conn.close()
-    return delivered, remaining, err
+    return delivered, rejected, remaining, err

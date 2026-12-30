@@ -1,7 +1,8 @@
 """
 Local web dashboard for speedwatch SQLite mode.
 Usage: python3 dashboard.py
-Configure port via DASHBOARD_PORT in .env (default 8080).
+Configure via DASHBOARD_PORT (default 8080) and DASHBOARD_HOST (default
+127.0.0.1, this machine only) in .env.
 """
 
 import http.server
@@ -12,8 +13,10 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
 PORT = int(os.getenv("DASHBOARD_PORT", "8080"))
+# There is no login, so only this machine can open the page unless .env says so.
+HOST = os.getenv("DASHBOARD_HOST") or "127.0.0.1"
 
-_HTML = """<!DOCTYPE html>
+_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -30,7 +33,7 @@ _HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<h1>speedwatch</h1>
+<h1>speedwatch <small style="font-size:.8rem;color:#999">times in UTC</small></h1>
 <div class="grid">
   <div class="card"><canvas id="download"></canvas></div>
   <div class="card"><canvas id="upload"></canvas></div>
@@ -153,8 +156,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    server = http.server.HTTPServer(('', PORT), Handler)
-    print(f'speedwatch dashboard → http://localhost:{PORT}')
+    server = http.server.HTTPServer((HOST, PORT), Handler)
+    print(f'speedwatch dashboard → http://{HOST}:{PORT}')
     try:
         server.serve_forever()
     except KeyboardInterrupt:

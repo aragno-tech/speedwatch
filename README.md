@@ -28,7 +28,7 @@ If you're having the same argument with your ISP, maybe this helps.
 - Built-in browser dashboard for SQLite mode; Grafana for InfluxDB mode
 - Backs off when Ookla refuses tests ([how often to test](SETUP_GUIDE.md#how-often-to-test-the-ookla-rate-limit))
 - Buffers InfluxDB results locally during an outage and delivers them later with their original time
-- Optional email alerts when a new server is used or results look unusual
+- Optional email alerts when a new server is used, when Ookla refuses tests, or when all servers fail
 
 ---
 
@@ -51,12 +51,9 @@ The Grafana dashboard is organized into three sections: a **Readme** panel expla
 the metrics, an **Overview** with the latest gauge readings per server, and a
 **Timeline** for historical analysis.
 
-![Download speed across two monitors over 7 days](docs/screenshot-timeline-multimon.png)
-*Two monitors reporting independently over 7 days. Each dip is timestamped and
-measurable — the kind of data that changes the conversation with your ISP.*
-
 ![Download and upload over time](docs/screenshot-timeline.png)
-*Download and upload trends over time from a single monitor.*
+*Download and upload trends over time from a single monitor. Each dip is timestamped and
+measurable — the kind of data that changes the conversation with your ISP.*
 
 ![Latest measurement per Ookla server](docs/screenshot-overview.png)
 *Current status — latest measurement per Ookla server, colour-coded by threshold.*
@@ -68,7 +65,8 @@ measurable — the kind of data that changes the conversation with your ISP.*
 
 The built-in dashboard (`dashboard.py`) provides a lightweight browser-based view
 without any cloud accounts. Run `python3 dashboard.py` and open `http://localhost:8080`
-in your browser.
+in a browser on the same machine. To open it from another machine, see
+[SETUP_GUIDE.md](SETUP_GUIDE.md#view-the-dashboard).
 
 ![SQLite dashboard](docs/screenshot-sqlite.png)
 *Download, upload and ping over time — plus average download per server.

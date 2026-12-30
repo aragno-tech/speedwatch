@@ -1,13 +1,9 @@
-# This project runs on Raspberry Pi OS (Debian Bookworm) which restricts
-# system-wide pip installs (PEP 668). Some packages are best installed via apt:
+# On Raspberry Pi OS and Debian, install the packages with apt instead. pip is not
+# allowed to install system-wide there (PEP 668):
 #
-#   sudo apt install python3-influxdb python3-requests python3-urllib3
-#
-# For packages not available via apt, use pip with --user or a virtualenv:
-#
-#   pip3 install python-dotenv
+#   sudo apt install python3-dotenv python3-influxdb python3-requests python3-urllib3
 
-python-dotenv==1.2.1
-influxdb==5.3.1
-requests==2.28.1
-urllib3==1.26.12
+python-dotenv
+influxdb>=5.3
+requests
+urllib3

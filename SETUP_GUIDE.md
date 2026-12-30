@@ -49,6 +49,7 @@ That's it for the guided path. The rest of this section covers what the script d
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 ```
 
 Edit `.env` — minimum required keys for SQLite mode:
@@ -77,12 +78,22 @@ Results are written to `var/speeds.db`.
 python3 dashboard.py
 ```
 
-Open `http://localhost:8080` in a browser.
+Open `http://localhost:8080` in a browser on the same machine.
+
+The dashboard has no login, so by default only the machine it runs on can open it.
+If the Pi has no screen, either use an SSH tunnel from your computer:
+
+```bash
+ssh -L 8080:localhost:8080 user@your-pi
+```
+
+or set `DASHBOARD_HOST=0.0.0.0` in `.env`. Then everyone on your network can open
+`http://your-pi:8080`.
 
 To start the dashboard automatically on reboot, add to crontab:
 
 ```
-@reboot cd /path/to/speedwatch && python3 dashboard.py >> log/dashboard.log 2>&1
+@reboot cd /path/to/speedwatch && python3 dashboard.py >> dashboard.log 2>&1
 ```
 
 #### Schedule speed tests
@@ -94,7 +105,7 @@ crontab -e
 Add (runs every 30 minutes):
 
 ```
-*/30 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> log/cron.log 2>&1
+*/30 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> cron.log 2>&1
 ```
 
 ---
@@ -135,8 +146,10 @@ A bucket is where your time-series data is stored.
 
 1. Go to **Load Data → API Tokens**
 2. Click **+ Generate API Token → All Access Token**
-   > **Note:** A custom token scoped to a single bucket will not work — the v1
-   > compatibility API requires the broader permissions that only an All Access token provides.
+   > **Note:** This guide was written with an All Access token. A custom token with read and
+   > write access to your bucket only is safer to keep on a Pi, but we have not verified that
+   > it works with the v1 compatibility API. Try it first if you like: step 3.4 shows whether
+   > writing works.
 3. Copy the token immediately — it won't be shown again
 4. This is your `INFLUXDB_TOKEN` value
 
@@ -193,16 +206,17 @@ speedtest --version
 ```bash
 git clone https://github.com/aragno-tech/speedwatch
 cd speedwatch
-pip3 install -r requirements.txt
+sudo apt install python3-dotenv python3-influxdb python3-requests python3-urllib3
 ```
 
-> On Raspberry Pi OS (Bookworm), if pip3 gives a "externally managed environment" error:
-> `pip3 install -r requirements.txt --user`
+> On systems without these packages: `pip3 install -r requirements.txt`, in a virtual
+> environment if pip refuses. Then use that environment's `python3` in cron too.
 
 ### 3.3 Configure `.env`
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 ```
 
 Edit `.env` with the credentials from your checklist:
@@ -222,6 +236,7 @@ MONITOR_SERVER_IDS=8018,12919,31861
 ```bash
 python3 speedwatch.py --test-write
 # Expected: influxdb write OK
+# On a wrong token, URL or bucket: influxdb write FAILED, with the reason
 ```
 
 Then in InfluxDB Cloud, go to **Data Explorer**, select your bucket and the
@@ -236,7 +251,7 @@ crontab -e
 Add (runs every 30 minutes):
 
 ```
-*/30 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> log/cron.log 2>&1
+*/30 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> cron.log 2>&1
 ```
 
 ---
@@ -331,18 +346,20 @@ from experience:
 - The same Pi has since tested every 30 minutes, with the server list fetched
   once a day. It was refused once in the two months after that, when several
   servers were tried right after each other.
-- Others report that all devices behind the same public IP address share the
-  limit. With more than one device or tool, test less often.
+- It may count per internet connection rather than per device. That is a guess in the
+  same discussion, based on one user with several instances. With more than one device
+  or tool behind the same connection, test less often.
 
 If you are refused, test once an hour or less:
 
 ```
-0 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> log/cron.log 2>&1
+0 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> cron.log 2>&1
 ```
 
 When Ookla refuses a test, speedwatch stops calling Ookla for one hour. The pause
 doubles if the next test is refused too, up to 24 hours, and ends when a test
-succeeds. You get one email per episode. The pause is stored in
+succeeds. When a server fails for another reason, at most three others are tried, with
+90 seconds between them. You get one email per episode. The pause is stored in
 `var/throttle_block`, and skipped runs are logged in `log/server_skip.log`. The
 pause leaves a gap in the speed results. Ping and name lookup are not affected.
 
@@ -368,7 +385,7 @@ The speedwatch script writes to InfluxDB with this structure:
 `lib/pingtest.py` writes two more measurements. Example cron line:
 
 ```
-* * * * * cd /path/to/speedwatch && python3 lib/pingtest.py 8.8.8.8 example.com 2>> log/pingtest.err.log
+* * * * * cd /path/to/speedwatch && python3 lib/pingtest.py 8.8.8.8 example.com 2>> pingtest.err.log
 ```
 
 | Measurement | Tags | Fields |
@@ -377,6 +394,11 @@ The speedwatch script writes to InfluxDB with this structure:
 | `dns` | host, address, url | resolved (1 or 0), resolve_ms |
 
 A failed name lookup is stored as `resolved=0` and not as packet loss, since no
-ping was sent. Points that cannot be delivered wait in `var/outbox.db` and are
-sent by a later `pingtest.py` run with the time they were measured. Without a
-`pingtest.py` cron line, nothing empties that queue.
+ping was sent. The lookup time is what the system needed to answer. If the system
+caches names, as systemd-resolved does, it can be the time of a cached answer.
+
+Points that cannot be delivered wait in `var/outbox.db`. The next run of `speedwatch.py`
+or `pingtest.py` sends them with the time they were measured. A point InfluxDB rejects, for
+example because it is older than the retention period, is set aside so it does not block the
+others. It stays in the same file with `rejected_at` and the reason in `last_error`, and the
+log gets a warning.

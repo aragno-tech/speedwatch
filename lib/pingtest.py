@@ -6,7 +6,7 @@ import os
 import time
 import urllib3
 
-from speedwatch_lib import deliver, flush_outbox, write_log, DEVICE_HOST, DEVICE_ADDRESS, _speedtest_running
+from speedwatch_lib import deliver, flush_outbox, write_log, DEVICE_HOST, DEVICE_ADDRESS, STORAGE, _speedtest_running
 
 # .env is loaded by speedwatch_lib on import, making os.getenv() available here
 PING_COUNT = int(os.getenv("PING_COUNT", "10"))
@@ -18,7 +18,11 @@ def run_ping(url):
     proc = subprocess.run(
         ['/usr/bin/ping', '-c', str(PING_COUNT), url],
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT
+        stderr=subprocess.STDOUT,
+        # Ping sends one packet a second and then waits up to ten seconds. Far
+        # beyond that it is stuck. The caller logs it and records no point, since
+        # a stuck program says nothing about the line.
+        timeout=PING_COUNT * 2 + 60
     )
     return proc.stdout.decode('utf-8', errors='replace')
 
@@ -91,6 +95,11 @@ def parse_ping_output(response):
 if __name__ == "__main__":
     urllib3.disable_warnings()
     urls = sys.argv[1:]
+
+    # Ping and dns points go to InfluxDB only. Without it every point would pile
+    # up in the outbox.
+    if STORAGE not in ('influxdb', 'both'):
+        sys.exit("pingtest.py needs STORAGE=influxdb or both in .env")
 
     # Deliver anything an earlier run had to buffer, before measuring. Skipped
     # automatically while a speedtest is in flight.

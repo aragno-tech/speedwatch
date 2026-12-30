@@ -23,6 +23,9 @@ try:
 except ImportError:  # pragma: no cover - depends on how the caller was started
     import outbox as _outbox
 
+for _d in ('var', 'log'):
+    os.makedirs(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', _d), exist_ok=True)
+
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.env'))
 EMAIL_SENDER = os.getenv("EMAIL_SENDER")
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
@@ -31,7 +34,7 @@ INFLUXDB_URL = os.getenv("INFLUXDB_URL")
 INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET")
 STORAGE = os.getenv("STORAGE", "influxdb")
 # EMAIL_RECIPIENTS is expected as a comma-separated string in .env
-RECIPIENTS = os.getenv("EMAIL_RECIPIENTS", "").split(",")
+RECIPIENTS = [r.strip() for r in os.getenv("EMAIL_RECIPIENTS", "").split(",") if r.strip()]
 # One log file per job. Both cron jobs previously wrote the same speed.log
 # through separate RotatingFileHandlers; concurrent writes and rotation
 # interleaved and corrupted the file.
@@ -138,6 +141,7 @@ MONITOR_SERVER_IDS = [s.strip() for s in os.getenv("MONITOR_SERVER_IDS", "").spl
 THROTTLE_BLOCK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'var', 'throttle_block')
 THROTTLE_MIN = 3600    # first cooldown after a rate-limit hit
 THROTTLE_MAX = 86400   # cap
+THROTTLE_MARGIN = 900
 
 # Ookla started refusing tests at the end of October 2026 that it had accepted
 # before; no limit is published (see "How often to test" in SETUP_GUIDE.md).
@@ -193,7 +197,9 @@ def set_throttle_block():
     """
     now = time.time()
     d = _read_throttle()
-    if d and now - d["until"] < d["cooldown"]:
+    # The margin covers cron: with tests once an hour, the next one comes just as
+    # the hour is up, and a few seconds would otherwise decide.
+    if d and now - d["until"] < d["cooldown"] + THROTTLE_MARGIN:
         cooldown, since, new_episode = min(d["cooldown"] * 2, THROTTLE_MAX), d["since"], False
     else:
         cooldown, since, new_episode = THROTTLE_MIN, now, True
@@ -264,11 +270,13 @@ def open_run_line():
     global _run_line_open, _run_line_has_text
     if not LOG:
         return
-    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-    _rotate_run_log_if_needed()
-    lead = "" if _ends_with_newline(LOG_PATH) else "\n"
-    with open(LOG_PATH, 'a') as f:
-        f.write(lead + stamp())
+    try:
+        _rotate_run_log_if_needed()
+        lead = "" if _ends_with_newline(LOG_PATH) else "\n"
+        with open(LOG_PATH, 'a') as f:
+            f.write(lead + stamp())
+    except OSError as e:
+        sys.stderr.write(f"{stamp()} log not writable: {e}\n")
     global _run_line_started
     _run_line_started = time.monotonic()
     _run_line_open = True
@@ -293,8 +301,13 @@ def _append_to_run_line(text):
     entry = " ".join(text.split())
     if not entry:
         return
-    with open(LOG_PATH, 'a') as f:
-        f.write((" | " if _run_line_has_text else " ") + entry)
+    try:
+        with open(LOG_PATH, 'a') as f:
+            f.write((" | " if _run_line_has_text else " ") + entry)
+    except OSError as e:
+        # A full disk must not cost the measurement.
+        sys.stderr.write(f"{stamp()} log not writable ({e}): {entry}\n")
+        return
     _run_line_has_text = True
 
 
@@ -322,6 +335,11 @@ MAIL_TIMEOUT = 30
 
 
 def send_email(subject, body, recipients, sender=EMAIL_SENDER, password=EMAIL_PASSWORD):
+    """Send one mail. Never raises: a notice that cannot be sent is logged, and
+    must not end a run that has a measurement to finish. Does nothing when email
+    is not set up."""
+    if not (sender and password and recipients):
+        return
     hostname = socket.gethostname()
     body = body + "\n\nFrom: " + hostname
     msg = MIMEText(body)
@@ -331,10 +349,14 @@ def send_email(subject, body, recipients, sender=EMAIL_SENDER, password=EMAIL_PA
     # Without a context smtplib does not check the server's certificate, and the
     # password would go to whoever answered. If it cannot be verified this
     # raises before login and no mail is sent.
-    with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=MAIL_TIMEOUT,
-                          context=ssl.create_default_context()) as smtp_server:
-        smtp_server.login(sender, password)
-        smtp_server.sendmail(sender, recipients, msg.as_string())
+    try:
+        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=MAIL_TIMEOUT,
+                              context=ssl.create_default_context()) as smtp_server:
+            smtp_server.login(sender, password)
+            smtp_server.sendmail(sender, recipients, msg.as_string())
+    except (OSError, smtplib.SMTPException) as e:
+        write_log(f"(Mail) could not send {subject!r}: {_short(e)}")
+        return
     print("Message sent!")
 
 
@@ -342,12 +364,29 @@ def write_result(tags, fields):
     """Write one speed result to the active storage backend (STORAGE env var)."""
     if STORAGE in ("sqlite", "both"):
         import lib.storage_sqlite as _sq
-        _sq.write_record(tags, fields)
+        try:
+            _sq.write_record(tags, fields)
+        except Exception as e:
+            # Must not keep the result from InfluxDB as well. The log is the
+            # last place left for it.
+            write_log(f"(SQLite) could not store {json.dumps(tags)} {json.dumps(fields)}: {_short(e)}")
     if STORAGE in ("influxdb", "both"):
         # Through deliver(), so a speed result survives a failed write the same
         # way a ping does. The measurement name stays "Ookla": renaming it
         # would split the existing series in two.
         deliver("Ookla", tags, fields)
+
+
+def write_test_result(tags, fields):
+    """Write one dummy result straight to the active backend. Raises on failure
+    and never uses the outbox."""
+    if STORAGE in ("sqlite", "both"):
+        import lib.storage_sqlite as _sq
+        _sq.write_record(tags, fields)
+        _sq.delete_test_records()
+    if STORAGE in ("influxdb", "both"):
+        create_influx_client().write_points(
+            build_influx_payload("Ookla", tags, fields, timestamp=_outbox.utc_now()))
 
 
 # Without a timeout the library waits forever for a reply, and a run can hang
@@ -413,9 +452,15 @@ def deliver(measurement, tags, fields):
         return True
     except Exception as e:
         _drop_client()
-        n = _outbox.enqueue(measurement, tags, fields, measured_at=measured_at, error=e)
+        try:
+            n = _outbox.enqueue(measurement, tags, fields, measured_at=measured_at, error=e)
+        except Exception as oe:
+            # Full disk or a locked database. The log is the last place left.
+            write_log(f"(Outbox) could not store {measurement} {measured_at} {json.dumps(tags)} "
+                      f"{json.dumps(fields)}: {_short(oe)}")
+            return False
         write_log(f"(Outbox) {measurement} buffered, {n} points pending. Cause: {_short(e)}")
-        if _outbox.over_cap():
+        if n > _outbox.MAX_ROWS:
             write_log(
                 f"(Outbox) WARNING: {n} points pending, over the limit "
                 f"{_outbox.MAX_ROWS}. Nothing is deleted, but check the delivery."
@@ -442,18 +487,29 @@ def _speedtest_running():
 
 def flush_outbox(limit=200):
     """Try to deliver buffered points. Returns (delivered, remaining)."""
-    if _outbox.pending_count() == 0:
+    try:
+        waiting = _outbox.pending_count()
+    except Exception as e:
+        write_log(f"(Outbox) cannot be read: {_short(e)}")
+        return 0, 0
+    if waiting == 0:
         return 0, 0
     if _speedtest_running():
-        return 0, _outbox.pending_count()
+        return 0, waiting
     try:
         client = _get_client()
     except Exception as e:
         write_log(f"(Outbox) could not create client: {_short(e)}")
-        return 0, _outbox.pending_count()
-    delivered, remaining, err = _outbox.flush(client.write_points, limit=limit)
+        return 0, waiting
+    try:
+        delivered, rejected, remaining, err = _outbox.flush(client.write_points, limit=limit)
+    except Exception as e:
+        write_log(f"(Outbox) cannot be read: {_short(e)}")
+        return 0, 0
+    if rejected:
+        write_log(f"(Outbox) WARNING: {rejected} points rejected by the database and set aside in var/outbox.db. Cause: {_short(err)}")
     if delivered:
         write_log(f"(Outbox) delivered {delivered} buffered points, {remaining} left")
-    elif err is not None:
+    elif err is not None and not rejected:
         write_log(f"(Outbox) delivery still failing, {remaining} pending. Cause: {_short(err)}")
     return delivered, remaining

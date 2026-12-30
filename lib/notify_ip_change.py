@@ -1,3 +1,4 @@
+import ipaddress
 import os
 import requests
 
@@ -7,7 +8,10 @@ IP_STORE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 
 
 def get_public_ip():
-    return requests.get('https://api.ipify.org').text
+    r = requests.get('https://api.ipify.org', timeout=30)
+    r.raise_for_status()
+    # Raises on anything that is not an address, such as an error page.
+    return str(ipaddress.ip_address(r.text.strip()))
 
 
 def update_ip_store(ip_addr, ip_store_path):

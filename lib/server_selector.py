@@ -20,10 +20,15 @@ SERVER_LIST_MAX_AGE = 86400  # refresh once a day
 
 def _fetch_server_list_live():
     """Run speedtest -L and return list of {id, name} dicts in proximity order."""
-    output = subprocess.Popen(
-        '/usr/bin/speedtest -L --accept-license --accept-gdpr',
-        shell=True, stdout=subprocess.PIPE
-    ).stdout.read().decode('utf-8')
+    try:
+        output = subprocess.run(
+            ['/usr/bin/speedtest', '-L', '--accept-license', '--accept-gdpr'],
+            stdout=subprocess.PIPE, timeout=60
+        ).stdout.decode('utf-8')
+    except (subprocess.TimeoutExpired, OSError) as e:
+        # An empty list makes the caller use the cached one.
+        write_log(f"(Server list) could not be fetched: {e}")
+        return []
     servers = []
     past_header = False
     for line in output.splitlines():

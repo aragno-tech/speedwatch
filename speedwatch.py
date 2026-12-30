@@ -6,7 +6,7 @@ import datetime
 import time
 
 from lib.speedwatch_lib import (
-    write_log, write_server_log, debug_log, send_email, write_result, stamp, open_run_line, close_run_line,
+    write_log, write_server_log, debug_log, send_email, write_result, write_test_result, flush_outbox, stamp, open_run_line, close_run_line,
     RECIPIENTS, DEVICE_HOST, DEVICE_ADDRESS,
     is_throttle_blocked, set_throttle_block, clear_throttle, throttle_remaining_hours, STORAGE,
     INFLUXDB_TOKEN, INFLUXDB_URL, INFLUXDB_BUCKET
@@ -15,18 +15,25 @@ from lib.server_selector import get_server_candidates, record_server_used
 
 _last_stderr = ""
 
+# A test takes 10 to 40 seconds. Far beyond that the CLI is stuck, and without a
+# limit the run would hang until someone stopped it.
+SPEEDTEST_TIMEOUT = 180
+# When the preferred server fails, try at most this many others, with a pause
+# before each. Several calls in the same second can trigger Ookla's rate limit.
+MAX_FALLBACKS = 3
+SERVER_PAUSE = 90
+
 
 def run_speedtest(server_id=None):
-    server_arg = f" -s {server_id}" if server_id else ""
     # --accept-license and --accept-gdpr are required for non-interactive/headless use
-    proc = subprocess.Popen(
-        '/usr/bin/speedtest --accept-license --accept-gdpr -f json --progress=no' + server_arg,
-        shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE
-    )
-    stdout, stderr = proc.communicate()
-    return stdout.decode('utf-8'), stderr.decode('utf-8')
+    cmd = ['/usr/bin/speedtest', '--accept-license', '--accept-gdpr', '-f', 'json', '--progress=no']
+    if server_id:
+        cmd += ['-s', str(server_id)]
+    # On a timeout run() kills the CLI and raises; the caller logs it as a
+    # failed test.
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=SPEEDTEST_TIMEOUT)
+    return proc.stdout.decode('utf-8'), proc.stderr.decode('utf-8')
 
 
 def extract_result(stdout):
@@ -91,7 +98,7 @@ def run_test_for_server(server_id=None):
     server_label = server_id if server_id else "closest"
 
     if is_throttle_blocked():
-        write_log(f"(Throttle block) Skipping speedtest — cooling down for 1 hour")
+        write_log(f"(Throttle block) Skipping speedtest — {throttle_remaining_hours():.1f} h left")
         write_server_log(f"SKIP server={server_label} reason=throttle_block")
         debug_log("Throttle block active, skipping")
         return False
@@ -128,7 +135,15 @@ def run_test_for_server(server_id=None):
         write_server_log(f"SKIP server={server_label} reason=exception error={str(e)!r}")
         return False
 
-    data = parse_speedtest_json(result)
+    try:
+        data = parse_speedtest_json(result)
+        for key in ('download', 'upload', 'ping', 'jitter', 'ploss'):
+            data[key] = float(data[key])
+    except (KeyError, TypeError, ValueError) as e:
+        # A result with a value missing is a failed test, not a crash.
+        write_log(f"(Speedtest error) Incomplete result from {server_label}: {type(e).__name__} {e}")
+        write_server_log(f"SKIP server={server_label} reason=incomplete_result stdout={stdout.strip()[:500]!r}")
+        return False
     tags = {"host": DEVICE_HOST, "address": DEVICE_ADDRESS, "server": data['server']}
     fields = {
         "download": float(data['download']),
@@ -234,10 +249,16 @@ if __name__ == "__main__":
         sys.exit(1)
 
     if test_write:
-        write_result(
-            {'host': DEVICE_HOST, 'address': DEVICE_ADDRESS, 'server': 'test'},
-            {'download': 1.0, 'upload': 1.0, 'ping': 1.0, 'jitter': 1.0, 'ploss': 0.0}
-        )
+        # Written directly and never buffered: a failed write must be seen here,
+        # and the dummy point must not be delivered later as a measurement.
+        try:
+            write_test_result(
+                {'host': DEVICE_HOST, 'address': DEVICE_ADDRESS, 'server': 'test'},
+                {'download': 1.0, 'upload': 1.0, 'ping': 1.0, 'jitter': 1.0, 'ploss': 0.0}
+            )
+        except Exception as e:
+            print(f'{active_storage} write FAILED: {e}')
+            sys.exit(1)
         print(f'{active_storage} write OK')
         sys.exit(0)
     server_ids = args
@@ -249,7 +270,7 @@ if __name__ == "__main__":
             run_test_for_server(server_id)
             # Sleep between servers to avoid hitting the Ookla throttle limit
             if i < len(server_ids) - 1:
-                time.sleep(90)
+                time.sleep(SERVER_PAUSE)
     else:
         # Normal cron invocation: auto-select next preferred server, fall back if it fails.
         # The block is checked FIRST: fetching the server list also calls
@@ -257,6 +278,7 @@ if __name__ == "__main__":
         if is_throttle_blocked():
             write_log(f"(Throttle block) {throttle_remaining_hours():.1f} h left — no Ookla calls this run")
             write_server_log("SKIP run — throttle block active, no Ookla calls made")
+            flush_outbox()
             close_run_line()
             sys.exit(0)
         preferred, fallbacks = get_server_candidates()
@@ -269,7 +291,8 @@ if __name__ == "__main__":
             if is_throttle_blocked():
                 write_server_log(f"SKIP fallbacks — throttle block active, not attempting {len(fallbacks)} fallback(s)")
             else:
-                for fallback in fallbacks:
+                for fallback in fallbacks[:MAX_FALLBACKS]:
+                    time.sleep(SERVER_PAUSE)
                     write_server_log(f"FALLBACK preferred={preferred['id']} ({preferred['name']}) trying_fallback={fallback['id']} ({fallback['name']})")
                     if run_test_for_server(fallback['id']):
                         # Advance rotation past the failed preferred server
@@ -277,14 +300,20 @@ if __name__ == "__main__":
                         clear_throttle()
                         succeeded = True
                         break
+                    if is_throttle_blocked():
+                        break
             if not succeeded:
-                write_log("(Error) All servers failed — preferred and all fallbacks")
+                write_log("(Error) All servers failed — preferred and the fallbacks tried")
                 if is_throttle_blocked():
                     write_log("(Info) Caused by the Ookla rate limit — one email per episode, not per run")
                 elif "ConfigurationError" in _last_stderr or "503" in _last_stderr:
                     write_log("(Info) Caused by a temporary Ookla outage (503) — email suppressed")
                 else:
-                    send_email(f"Speedtest error: {DEVICE_HOST}", "All servers failed — preferred and all fallbacks", RECIPIENTS)
+                    send_email(f"Speedtest error: {DEVICE_HOST}", "All servers failed — preferred and the fallbacks tried", RECIPIENTS)
+
+    # Deliver anything an earlier run had to buffer. After the test, so it never
+    # shares the line with a measurement or delays one.
+    flush_outbox()
 
     # Reached only when the run ended cleanly; see close_run_line().
     close_run_line()

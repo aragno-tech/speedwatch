@@ -34,7 +34,7 @@ def _connect():
 
 def write_record(tags, fields):
     """Insert one speed result row. tags: {host, address, server}. fields: {download, upload, ping, jitter, ploss}."""
-    ts = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     with _connect() as conn:
         conn.execute(
             "INSERT INTO speeds (timestamp, host, address, server, download, upload, ping, jitter, ploss) "
@@ -58,6 +58,12 @@ def write_record(tags, fields):
             ")",
             (SQLITE_MAX_ROWS,)
         )
+
+
+def delete_test_records():
+    """Remove the dummy rows --test-write makes, so they never show as results."""
+    with _connect() as conn:
+        conn.execute("DELETE FROM speeds WHERE server = 'test'")
 
 
 def read_records(limit=500):
