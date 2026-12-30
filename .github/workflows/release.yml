@@ -1,0 +1,36 @@
+# Creates or updates the GitHub release for the newest version in CHANGELOG.md.
+# The tag must exist already. Uses only the token GitHub makes for each run.
+name: Release
+
+on:
+  push:
+    branches: [master]
+    paths: [CHANGELOG.md]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish the newest version in CHANGELOG.md
+        run: |
+          set -euo pipefail
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/$GH_REPO/contents/CHANGELOG.md?ref=$GITHUB_SHA" > changelog.md
+          tag=$(sed -nE 's/^## (v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' changelog.md | sed -n 1p)
+          [ -n "$tag" ] || { echo "No version heading in CHANGELOG.md"; exit 1; }
+          awk '/^## /{n++; next} n==1' changelog.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "No text under $tag"; exit 1; }
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release edit "$tag" --title "$tag" --notes-file notes.md
+          else
+            gh release create "$tag" --verify-tag --title "$tag" --notes-file notes.md
+          fi
