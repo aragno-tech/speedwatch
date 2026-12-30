@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import subprocess
 import sys
@@ -5,9 +6,9 @@ import datetime
 import time
 
 from lib.speedwatch_lib import (
-    write_log, write_server_log, debug_log, send_email, write_result,
+    write_log, write_server_log, debug_log, send_email, write_result, stamp, open_run_line, close_run_line,
     RECIPIENTS, DEVICE_HOST, DEVICE_ADDRESS,
-    is_throttle_blocked, set_throttle_block, STORAGE,
+    is_throttle_blocked, set_throttle_block, clear_throttle, throttle_remaining_hours, STORAGE,
     INFLUXDB_TOKEN, INFLUXDB_URL, INFLUXDB_BUCKET
 )
 from lib.server_selector import get_server_candidates, record_server_used
@@ -28,8 +29,32 @@ def run_speedtest(server_id=None):
     return stdout.decode('utf-8'), stderr.decode('utf-8')
 
 
-def parse_speedtest_json(response):
-    data = json.loads(response)
+def extract_result(stdout):
+    """Find the result object in the CLI's JSON output.
+
+    Returns (result, messages): the object whose "type" is "result", or None,
+    and the messages of any other objects the CLI printed. The CLI sometimes
+    answers with a log object instead of a result. The code used to take
+    whatever came back as a result and crash on data['server'].
+    """
+    result, messages = None, []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            messages.append(line[:200])
+            continue
+        if isinstance(obj, dict) and obj.get('type') == 'result' and 'server' in obj:
+            result = obj
+        elif isinstance(obj, dict):
+            messages.append(str(obj.get('message') or obj.get('error') or obj)[:200])
+    return result, messages
+
+
+def parse_speedtest_json(data):
     srv = data['server']
     return {
         'server':   f"{srv['name']} - {srv['location']} (id: {srv['id']})",
@@ -39,6 +64,25 @@ def parse_speedtest_json(response):
         'upload':   data['upload']['bandwidth'] * 8 / 1_000_000,
         'ploss':    data.get('packetLoss', 0.0),
     }
+
+
+def ip_version(result):
+    """4 or 6: the IP version the CLI ran the test over, or None if unclear.
+
+    The CLI picks the version itself and may change it without notice. Both the local address
+    and the server address in the result must agree, since a guess stored as a
+    measurement is worse than a missing value. Never raises: a missing version
+    must not cost the sample.
+    """
+    found = []
+    for section, key in (('interface', 'internalIp'), ('server', 'ip')):
+        try:
+            addr = ipaddress.ip_address(result[section][key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        mapped = getattr(addr, 'ipv4_mapped', None)
+        found.append(4 if mapped else addr.version)
+    return found[0] if found[0] == found[1] else None
 
 
 def run_test_for_server(server_id=None):
@@ -52,27 +96,39 @@ def run_test_for_server(server_id=None):
         debug_log("Throttle block active, skipping")
         return False
 
-    start_time = datetime.datetime.now()
-
     try:
+        # Only the CLI is timed, so the figure on the log line is Ookla's time
+        # and not Ookla plus the InfluxDB write.
+        t0 = time.monotonic()
         stdout, stderr = run_speedtest(server_id)
+        ookla_seconds = time.monotonic() - t0
         _last_stderr = stderr
         if "Limit reached" in stderr or "Limit reached" in stdout:
-            set_throttle_block()
-            write_log(f"(Throttle) Ookla rate limit hit — blocking CLI for 1 hour")
+            new_episode = set_throttle_block()
+            hours = throttle_remaining_hours()
+            write_log(f"(Throttle) Ookla rate limit hit — blocking CLI for {hours:.0f} h")
             write_server_log(f"SKIP server={server_label} reason=rate_limit stderr={stderr.strip()!r}")
-            send_email(f"Speedtest throttled: {DEVICE_HOST}", "Ookla rate limit hit. CLI blocked for 1 hour.", RECIPIENTS)
+            if new_episode:
+                send_email(f"Speedtest throttled: {DEVICE_HOST}",
+                           f"Ookla rate limit hit. CLI blocked for {hours:.0f} h, doubling on repeat hits up to 24 h. "
+                           "No further mail until the episode ends.", RECIPIENTS)
             return False
         if not stdout:
             write_log(f"(Speedtest error) Server not found: {server_label}")
             write_server_log(f"SKIP server={server_label} reason=no_output stderr={stderr.strip()!r}")
+            return False
+        result, messages = extract_result(stdout)
+        if result is None:
+            said = "; ".join(messages) or "no result object"
+            write_log(f"(Speedtest error) No result from {server_label}: {said}")
+            write_server_log(f"SKIP server={server_label} reason=no_result stdout={stdout.strip()[:500]!r} stderr={stderr.strip()[:300]!r}")
             return False
     except Exception as e:
         write_log(f"(Speedtest error) Exception for server {server_label}: {e}")
         write_server_log(f"SKIP server={server_label} reason=exception error={str(e)!r}")
         return False
 
-    data = parse_speedtest_json(stdout)
+    data = parse_speedtest_json(result)
     tags = {"host": DEVICE_HOST, "address": DEVICE_ADDRESS, "server": data['server']}
     fields = {
         "download": float(data['download']),
@@ -81,17 +137,41 @@ def run_test_for_server(server_id=None):
         "jitter": float(data['jitter']),
         "ploss": float(data['ploss'])
     }
+    # A field, not a tag: a new tag value would split the existing series.
+    version = ip_version(result)
+    if version is not None:
+        fields["ip_version"] = float(version)
+    else:
+        iface, srv = result.get('interface') or {}, result.get('server') or {}
+        write_server_log(f"NOTE server={server_label} ip_version unclear: "
+                         f"internalIp={iface.get('internalIp')!r} server.ip={srv.get('ip')!r}")
     debug_log(f"Writing result via {STORAGE}: {tags} {fields}")
     write_result(tags, fields)
 
-    end_time = datetime.datetime.now()
-    write_log(
-        f"{start_time.strftime('%H:%M:%S')} - {server_label} - {data['server']} - {data['download']} - {end_time.strftime('%H:%M:%S')}"
-    )
+    # The run line already carries the timestamp; this entry adds the server,
+    # the result and how long the test took. data['server'] ends in
+    # "(id: N)", which would repeat the label.
+    name = data['server'].rsplit(' (id:', 1)[0]
+    write_log(f"{server_label} {name}: {float(data['download']):.1f} Mbit/s, {ookla_seconds:.0f} s")
     return True
 
 
 if __name__ == "__main__":
+    # A crash used to leave a START line and nothing else when cron discards
+    # output. Write any uncaught exception to the log, stamped like every other
+    # line, then let it reach stderr as before. Redirect stderr in cron to keep
+    # the traceback, for example 2>> log/speedwatch.err.log.
+    import traceback
+
+    def _log_crash(exc_type, exc, tb):
+        try:
+            write_log(f"Crash: {exc_type.__name__}: {exc} (traceback on stderr)")
+        finally:
+            sys.stderr.write(f"{stamp()} (Crash)\n")
+            sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _log_crash
+
     args = sys.argv[1:]
 
     # Parse --storage=<backend> override
@@ -161,8 +241,7 @@ if __name__ == "__main__":
         print(f'{active_storage} write OK')
         sys.exit(0)
     server_ids = args
-    script_start_time = datetime.datetime.now()
-    write_log(f"--START-- {script_start_time.strftime('%H:%M:%S')} --START--")
+    open_run_line()
 
     if server_ids:
         # Manual override: server IDs supplied as arguments (useful for testing)
@@ -172,11 +251,19 @@ if __name__ == "__main__":
             if i < len(server_ids) - 1:
                 time.sleep(90)
     else:
-        # Normal cron invocation: auto-select next preferred server, fall back if it fails
+        # Normal cron invocation: auto-select next preferred server, fall back if it fails.
+        # The block is checked FIRST: fetching the server list also calls
+        # Ookla, and doing that while blocked keeps the cooldown from cooling.
+        if is_throttle_blocked():
+            write_log(f"(Throttle block) {throttle_remaining_hours():.1f} h left — no Ookla calls this run")
+            write_server_log("SKIP run — throttle block active, no Ookla calls made")
+            close_run_line()
+            sys.exit(0)
         preferred, fallbacks = get_server_candidates()
 
         if run_test_for_server(preferred['id']):
             record_server_used(preferred['id'], preferred['name'])
+            clear_throttle()
         else:
             succeeded = False
             if is_throttle_blocked():
@@ -187,14 +274,17 @@ if __name__ == "__main__":
                     if run_test_for_server(fallback['id']):
                         # Advance rotation past the failed preferred server
                         record_server_used(preferred['id'], preferred['name'])
+                        clear_throttle()
                         succeeded = True
                         break
             if not succeeded:
                 write_log("(Error) All servers failed — preferred and all fallbacks")
-                if "ConfigurationError" in _last_stderr or "503" in _last_stderr:
-                    write_log("(Info) Feil skyldes midlertidig Ookla-nedetid (503) — e-post undertrykkes")
+                if is_throttle_blocked():
+                    write_log("(Info) Caused by the Ookla rate limit — one email per episode, not per run")
+                elif "ConfigurationError" in _last_stderr or "503" in _last_stderr:
+                    write_log("(Info) Caused by a temporary Ookla outage (503) — email suppressed")
                 else:
                     send_email(f"Speedtest error: {DEVICE_HOST}", "All servers failed — preferred and all fallbacks", RECIPIENTS)
 
-    script_end_time = datetime.datetime.now()
-    write_log(f"--END-- {script_start_time.strftime('%H:%M:%S')}->{script_end_time.strftime('%H:%M:%S')} --END--")
+    # Reached only when the run ended cleanly; see close_run_line().
+    close_run_line()

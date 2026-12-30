@@ -26,6 +26,8 @@ If you're having the same argument with your ISP, maybe this helps.
 - Rotates between a pool of preferred Ookla servers
 - Writes results to SQLite (local) or InfluxDB (cloud)
 - Built-in browser dashboard for SQLite mode; Grafana for InfluxDB mode
+- Backs off when Ookla refuses tests ([how often to test](SETUP_GUIDE.md#how-often-to-test-the-ookla-rate-limit))
+- Buffers InfluxDB results locally during an outage and delivers them later with their original time
 - Optional email alerts when a new server is used or results look unusual
 
 ---
@@ -109,5 +111,5 @@ For the multi-location mode (InfluxDB + Grafana) or manual setup: [SETUP_GUIDE.m
 
 | Script | What it does |
 |---|---|
-| `lib/pingtest.py` | Periodic ping tests to configured hosts |
+| `lib/pingtest.py` | Ping and name lookup times for the hosts you give it (InfluxDB mode) |
 | `lib/notify_ip_change.py` | Emails you when your public IP changes |

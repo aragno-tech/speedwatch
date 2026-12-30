@@ -1,4 +1,7 @@
 import os
+import time
+import tempfile
+import json
 import re
 import subprocess
 
@@ -11,7 +14,11 @@ LAST_SERVER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 KNOWN_SERVERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'var', 'known_servers')
 
 
-def fetch_server_list_from_cli():
+SERVER_LIST_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'var', 'server_list.json')
+SERVER_LIST_MAX_AGE = 86400  # refresh once a day
+
+
+def _fetch_server_list_live():
     """Run speedtest -L and return list of {id, name} dicts in proximity order."""
     output = subprocess.Popen(
         '/usr/bin/speedtest -L --accept-license --accept-gdpr',
@@ -29,6 +36,32 @@ def fetch_server_list_from_cli():
         if len(parts) >= 3:
             servers.append({'id': parts[0], 'name': f"{parts[1]} - {parts[2]}"})
     return servers
+
+
+def fetch_server_list_from_cli():
+    """Server list, fetched from Ookla at most once a day.
+
+    It used to be fetched on every run, which doubled the requests Ookla sees.
+    The series is unaffected: the server tag on a result comes from the test
+    itself, not from this list. A failed refresh falls back to the cached list.
+    """
+    cached = None
+    if os.path.isfile(SERVER_LIST_CACHE):
+        try:
+            with open(SERVER_LIST_CACHE) as f:
+                cached = json.load(f)
+        except (ValueError, OSError):
+            cached = None
+    if cached and time.time() - cached.get('fetched_at', 0) < SERVER_LIST_MAX_AGE:
+        return cached['servers']
+    servers = _fetch_server_list_live()
+    if servers:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(SERVER_LIST_CACHE), prefix='.servers.', suffix='.tmp')
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'fetched_at': time.time(), 'servers': servers}, f)
+        os.replace(tmp, SERVER_LIST_CACHE)
+        return servers
+    return cached['servers'] if cached else []
 
 
 def read_last_server_id():

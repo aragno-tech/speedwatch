@@ -8,7 +8,7 @@ python3 speedwatch.py
         │
         ▼
  get_server_candidates()
-   ├─ speedtest -L  ──────────────────► list of {id, name} servers
+   ├─ speedtest -L (cached 24 h) ─────► list of {id, name} servers
    ├─ read var/last_server_id
    └─ if MONITOR_SERVER_IDS set:
        └─ rotate through those IDs; fallbacks = remaining -L servers
@@ -34,7 +34,7 @@ python3 speedwatch.py
       returns (stdout, stderr)                                      │
         │                                                           │
         ├─► "Limit reached" in stderr/stdout?                       │
-        │       YES └──► set_throttle_block()                       │
+        │       YES └──► set_throttle_block() (1 h, doubles to 24) │
         │                write_log + send_email                     │
         │                write_server_log(SKIP reason=rate_limit)   │
         │                return False ──────────────────────────────┤
@@ -49,7 +49,7 @@ python3 speedwatch.py
         │                                                           │
         ▼                                                           │
  write_result(tags, fields)                                        │
-   ├─ STORAGE=influxdb → create_influx_client().write_points()     │
+   ├─ STORAGE=influxdb → deliver(); var/outbox.db if it fails      │
    ├─ STORAGE=sqlite   → storage_sqlite.write_record()             │
    └─ STORAGE=both     → both of the above                         │
         │                                                           │

@@ -312,6 +312,42 @@ MONITOR_SERVER_IDS=8018,12919,31861
 
 ---
 
+## How often to test: the Ookla rate limit
+
+Since the end of October 2026, Ookla has refused tests that worked before, with
+this message:
+
+```
+Limit reached: Too many requests received. You may run the Speedtest CLI on a
+single computer for personal, non-commercial use only.
+```
+
+We have found no published number or announcement from Ookla. What we know is
+from experience:
+
+- One Pi testing every 15 minutes was refused from October 30, 2026, after
+  running that way without trouble. Other projects reported the same from that
+  day ([speedtest-tracker discussion](https://github.com/alexjustesen/speedtest-tracker/discussions/2909)).
+- The same Pi has since tested every 30 minutes, with the server list fetched
+  once a day. It was refused once in the two months after that, when several
+  servers were tried right after each other.
+- Others report that all devices behind the same public IP address share the
+  limit. With more than one device or tool, test less often.
+
+If you are refused, test once an hour or less:
+
+```
+0 * * * * cd /path/to/speedwatch && python3 speedwatch.py >> log/cron.log 2>&1
+```
+
+When Ookla refuses a test, speedwatch stops calling Ookla for one hour. The pause
+doubles if the next test is refused too, up to 24 hours, and ends when a test
+succeeds. You get one email per episode. The pause is stored in
+`var/throttle_block`, and skipped runs are logged in `log/server_skip.log`. The
+pause leaves a gap in the speed results. Ping and name lookup are not affected.
+
+---
+
 ## Data Reference
 
 The speedwatch script writes to InfluxDB with this structure:
@@ -327,3 +363,20 @@ The speedwatch script writes to InfluxDB with this structure:
 | Field: ping | milliseconds (float) |
 | Field: jitter | milliseconds (float) |
 | Field: ploss | percent (float) |
+| Field: ip_version | 4 or 6, the IP version the test ran over; left out if unclear |
+
+`lib/pingtest.py` writes two more measurements. Example cron line:
+
+```
+* * * * * cd /path/to/speedwatch && python3 lib/pingtest.py 8.8.8.8 example.com 2>> log/pingtest.err.log
+```
+
+| Measurement | Tags | Fields |
+|---------|-------|-------|
+| `ping` | host, address, url, load (`idle` or `speedtest`) | ploss, min, avg, max, jitter |
+| `dns` | host, address, url | resolved (1 or 0), resolve_ms |
+
+A failed name lookup is stored as `resolved=0` and not as packet loss, since no
+ping was sent. Points that cannot be delivered wait in `var/outbox.db` and are
+sent by a later `pingtest.py` run with the time they were measured. Without a
+`pingtest.py` cron line, nothing empties that queue.
