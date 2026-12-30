@@ -379,7 +379,7 @@ The speedwatch script writes to InfluxDB with this structure:
 | Field: upload | Mbps (float) |
 | Field: ping | milliseconds (float) |
 | Field: jitter | milliseconds (float) |
-| Field: ploss | percent (float) |
+| Field: ploss | percent (float); left out if Ookla did not report it |
 | Field: ip_version | 4 or 6, the IP version the test ran over; left out if unclear |
 
 `lib/pingtest.py` writes two more measurements. Example cron line:

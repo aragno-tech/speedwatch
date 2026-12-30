@@ -69,7 +69,9 @@ def parse_speedtest_json(data):
         'jitter':   data['ping']['jitter'],
         'download': data['download']['bandwidth'] * 8 / 1_000_000,
         'upload':   data['upload']['bandwidth'] * 8 / 1_000_000,
-        'ploss':    data.get('packetLoss', 0.0),
+        # The CLI leaves packetLoss out when it could not measure it. None, not
+        # 0: a loss nobody measured must not look like a perfect line.
+        'ploss':    data.get('packetLoss'),
     }
 
 
@@ -137,8 +139,10 @@ def run_test_for_server(server_id=None):
 
     try:
         data = parse_speedtest_json(result)
-        for key in ('download', 'upload', 'ping', 'jitter', 'ploss'):
+        for key in ('download', 'upload', 'ping', 'jitter'):
             data[key] = float(data[key])
+        if data['ploss'] is not None:
+            data['ploss'] = float(data['ploss'])
     except (KeyError, TypeError, ValueError) as e:
         # A result with a value missing is a failed test, not a crash.
         write_log(f"(Speedtest error) Incomplete result from {server_label}: {type(e).__name__} {e}")
@@ -150,8 +154,11 @@ def run_test_for_server(server_id=None):
         "upload": float(data['upload']),
         "ping": float(data['ping']),
         "jitter": float(data['jitter']),
-        "ploss": float(data['ploss'])
     }
+    if data['ploss'] is not None:
+        fields["ploss"] = data['ploss']
+    else:
+        write_server_log(f"NOTE server={server_label} packet loss not reported by Ookla")
     # A field, not a tag: a new tag value would split the existing series.
     version = ip_version(result)
     if version is not None:
